@@ -3,11 +3,14 @@
   DeepSeek Harness 图形化升级向导
 
   流程：
-    第 1 步  显示当前版本  ->  点「下一步」
-    第 2 步  查询 npm 最新版本（alpha / latest / next）
-    第 3 步  有新版则询问是否升级；确认后停止所有 dsh 实例与端口
-    第 4 步  执行 npm 升级（进度条 + 百分比）
-    第 5 步  校验版本并启动 dsh web，显示访问地址
+    第 1 步  显示当前版本（CLI + 桌面版），选目标通道（latest / next / alpha / auto）
+    第 2 步  点「下一步」查 npm 版本，按所选通道算出目标版本（跨通道取最大时也排除 0.0.0-stage 占位包）
+    第 3 步  升级前预检：Node 版本是否满足目标包 engines、registry 可达、目标版本存在、磁盘余量、安装目录可写
+            任何一项不通过都在这里中止，服务不会被停
+    第 4 步  有新版则询问是否升级；确认后先把当前版本打成 tarball 缓存（用于回滚），再停止所有 dsh 实例与端口
+    第 5 步  执行 npm 升级（进度条 + 百分比）
+    第 6 步  启动 dsh web 并做健康检查：包版本 / dsh --version / 3080 监听 / token 地址 / 插件加载报错
+            健康检查不通过 -> 自动回滚到旧版本并重新拉起服务
     任何环节失败：界面提示 + 生成结构化错误日志，方便交给 AI Agent 分析
 #>
 param(
@@ -24,12 +27,14 @@ $Npm        = 'C:\Program Files\nodejs\npm.cmd'       # 强制使用系统 npm�
 $SystemNode = 'C:\Program Files\nodejs\node.exe'
 $DshCmd     = Join-Path $env:APPDATA 'npm\dsh.cmd'
 $DshPkg     = Join-Path $env:APPDATA 'npm\node_modules\@deepseek-ai\dsh\package.json'
+$DesktopDir = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness'
 $KnownPorts = @(3080, 18788)                            # Web UI / billion-context
 $WorkDir    = Join-Path $env:USERPROFILE 'Desktop'      # dsh web 的默认工作区
 
 $RootDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $LogDir  = Join-Path $RootDir 'logs'
 if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+$PkgCache = Join-Path $LogDir 'pkgcache'                # 回滚用的旧版本 tarball 缓存
 
 $script:RunLog      = Join-Path $LogDir ('dsh-upgrade-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $script:LogLines    = @()
@@ -39,6 +44,8 @@ $script:LastError   = $null
 $script:NpmStdout   = ''
 $script:NpmStderr   = ''
 $script:WebUrl      = ''
+$script:WebStdErrPath = ''
+$script:BeforeVer   = ''
 
 # ---------------- 通用函数 ----------------
 function Add-Log([string]$Line) {
@@ -117,6 +124,150 @@ function Compare-SemVer([string]$a, [string]$b) {
         }
     }
     return 0
+}
+
+# ---- 版本号工具：三元组 / semver 区间（用于校验 Node 是否满足 engines.node） ----
+function Get-VerTriple([string]$v) {
+    if (-not $v) { return $null }
+    $m = [regex]::Match($v.Trim(), '^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?')
+    if (-not $m.Success) { return $null }
+    $minor = if ($m.Groups[2].Success) { [int]$m.Groups[2].Value } else { 0 }
+    $patch = if ($m.Groups[3].Success) { [int]$m.Groups[3].Value } else { 0 }
+    return @([int]$m.Groups[1].Value, $minor, $patch)
+}
+
+function Compare-Triple($a, $b) {
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($a[$i] -gt $b[$i]) { return 1 }
+        if ($a[$i] -lt $b[$i]) { return -1 }
+    }
+    return 0
+}
+
+# 支持 >= <= > < = ~ ^ 六种比较符；Node 的 engines 实际只用到 ≥/^，这里按需覆盖
+function Test-Comparator([int[]]$Ver, [string]$Cmp) {
+    $m = [regex]::Match($Cmp, '^(>=|<=|>|<|~|\^|=)?\s*v?(\d+(?:\.\d+){0,2})')
+    if (-not $m.Success) { return $true }      # 无法识别就别拦人，交给 npm 自己报错
+    $op = $m.Groups[1].Value
+    if (-not $op) { $op = '=' }
+    $ref = Get-VerTriple $m.Groups[2].Value
+    if (-not $ref) { return $true }
+    $c = Compare-Triple $Ver $ref
+
+    if ($op -eq '>=') { return ($c -ge 0) }
+    if ($op -eq '<=') { return ($c -le 0) }
+    if ($op -eq '>') { return ($c -gt 0) }
+    if ($op -eq '<') { return ($c -lt 0) }
+    if ($op -eq '=') { return ($c -eq 0) }
+    if ($op -eq '~') {
+        if ($c -lt 0) { return $false }
+        return ((Compare-Triple $Ver @($ref[0], ($ref[1] + 1), 0)) -lt 0)
+    }
+    # ^x.y.z：x>0 时上限 (x+1).0.0；x=0 且 y>0 时上限 0.(y+1).0
+    if ($c -lt 0) { return $false }
+    if ($ref[0] -gt 0) { return ((Compare-Triple $Ver @(($ref[0] + 1), 0, 0)) -lt 0) }
+    if ($ref[1] -gt 0) { return ((Compare-Triple $Ver @(0, ($ref[1] + 1), 0)) -lt 0) }
+    return ((Compare-Triple $Ver @(0, 0, ($ref[2] + 1))) -lt 0)
+}
+
+function Test-VersionRange([string]$Version, [string]$Range) {
+    $ver = Get-VerTriple $Version
+    if (-not $ver) { return $false }
+    if (-not $Range) { return $true }
+    foreach ($clause in ($Range -split '\|\|')) {
+        $parts = @($clause.Trim() -split '\s+' | Where-Object { $_ })
+        if ($parts.Count -eq 0) { continue }
+        $ok = $true
+        foreach ($p in $parts) {
+            if (-not (Test-Comparator $ver $p)) { $ok = $false; break }
+        }
+        if ($ok) { return $true }
+    }
+    return $false
+}
+
+# ---- 通道选择：只认官方三个发布通道 ----
+# stage 通道里出现的是 CI 占位包（0.0.0-stage.1，engines/bin 均为 null、零依赖），
+# 一律过滤，避免"跨通道取最大版本"时被 0.0.0 这种非法候选带偏。
+$ChannelWhitelist = @('latest', 'next', 'alpha')
+
+function Get-TagVersion($Tags, [string]$Name) {
+    if (-not $Tags) { return '' }
+    $prop = $Tags.PSObject.Properties[$Name]
+    if (-not $prop) { return '' }
+    $v = [string]$prop.Value
+    if (-not $v.Trim()) { return '' }
+    if ($v.Trim() -match '^0\.0\.0') { return '' }
+    if ($v.Trim() -match '-stage\.') { return '' }
+    return $v.Trim()
+}
+
+# 返回 @{ Version；Source；Candidates }；Channel 传 auto 时在三个通道里取 semver 最大
+function Resolve-TargetVersion($Tags, [string]$Channel) {
+    $cands = @()
+    foreach ($n in $ChannelWhitelist) {
+        $v = Get-TagVersion $Tags $n
+        if ($v) { $cands += [pscustomobject]@{ Channel = $n; Version = $v } }
+    }
+    if ($cands.Count -eq 0) {
+        throw 'npm dist-tags 里没有可用的 latest / next / alpha 版本（可能网络异常或包已下架）'
+    }
+
+    $hit = @($cands | Where-Object { $_.Channel -eq $Channel })
+    if ($Channel -eq 'auto' -or $hit.Count -eq 0) {
+        $best = $cands[0]
+        foreach ($c in $cands) {
+            if ((Compare-SemVer $c.Version $best.Version) -gt 0) { $best = $c }
+        }
+        $why = if ($Channel -eq 'auto') { '多通道取最高' } else { "所选通道 $Channel 不可用，已回退到最高可用" }
+        return [pscustomobject]@{ Version = $best.Version; Source = ("{0}（{1} 通道）" -f $why, $best.Channel); Candidates = $cands }
+    }
+    return [pscustomobject]@{ Version = $hit[0].Version; Source = ("{0} 通道" -f $hit[0].Channel); Candidates = $cands }
+}
+
+# ---- 桌面版版本（Electron 安装目录里的 version 文本文件） ----
+function Get-DesktopVersion {
+    $files = @(
+        (Join-Path $DesktopDir 'version'),
+        (Join-Path $DesktopDir 'resources\app\package.json')
+    )
+    foreach ($f in $files) {
+        if (-not (Test-Path $f)) { continue }
+        try {
+            $raw = (Get-Content -LiteralPath $f -Raw -ErrorAction Stop)
+            if ($f -like '*.json') { $raw = (($raw | ConvertFrom-Json).version) }
+            $m = [regex]::Match([string]$raw, '\d+\.\d+\.\d+(?:-[0-9A-Za-z\.\-]+)?')
+            if ($m.Success) { return $m.Value }
+        }
+        catch { }
+    }
+    return ''
+}
+
+function Get-DesktopNote([string]$CliVer, [string]$DeskVer) {
+    if (-not $DeskVer) { return '桌面版：未检测到安装' }
+    try {
+        $d = ConvertTo-VerParts $DeskVer
+        if ($CliVer -notmatch '^\d') { return ("桌面版：{0}（请在桌面版应用内更新）" -f $DeskVer) }
+        $c = ConvertTo-VerParts $CliVer
+        # 0.2.x -> 0.4.x 差的是次版本号，别把 minor 差说成"大版本"
+        $majorGap = $c.major - $d.major
+        $minorGap = $c.minor - $d.minor
+        if ($majorGap -ge 1) {
+            return ("桌面版：{0}（比 CLI 落后 {1} 个大版本，请在桌面版应用内更新）" -f $DeskVer, $majorGap)
+        }
+        if ($majorGap -eq 0 -and $minorGap -ge 1) {
+            return ("桌面版：{0}（比 CLI 落后 {1} 个版本，请在桌面版应用内更新）" -f $DeskVer, $minorGap)
+        }
+        return ("桌面版：{0}" -f $DeskVer)
+    }
+    catch { return ("桌面版：{0}" -f $DeskVer) }
+}
+
+function Get-CurrentVersionText {
+    $cli = Get-InstalledVersion
+    $desk = Get-DesktopVersion
+    return "CLI 版本：$cli    桌面版：$(if ($desk) { $desk } else { '未检测到' })"
 }
 
 # 查询 npm dist-tags，30 秒超时
@@ -239,8 +390,10 @@ function Stop-Instances {
 function Invoke-NpmInstall([string]$Spec) {
     $out = Join-Path $env:TEMP ('dsh-npm-{0}.out' -f [guid]::NewGuid().ToString('N'))
     $err = "$out.err"
+    # Spec 可以是通道名（latest/next/alpha）、精确版本号、@scope/name@ver，或本地 .tgz 路径（回滚用）
+    $pkgArg = if ($Spec -match '^@deepseek-ai/' -or $Spec -match '\.tgz$') { $Spec } else { "@deepseek-ai/dsh@$Spec" }
     $args = @(
-        'install', '-g', "@deepseek-ai/dsh@$Spec",
+        'install', '-g', $pkgArg,
         '--allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs'
     )
     Add-Log ('执行："{0}" {1}' -f $Npm, ($args -join ' '))
@@ -277,10 +430,196 @@ function Invoke-NpmInstall([string]$Spec) {
     }
 }
 
+# ---------------- 预检（升级前只读检查，不通过就不动服务） ----------------
+function New-PreflightItem([string]$Name, [bool]$Ok, [string]$Detail) {
+    return [pscustomobject]@{ Name = $Name; Ok = $Ok; Detail = $Detail }
+}
+
+function Invoke-NpmQuery([string[]]$NpmArgs, [int]$TimeoutSec = 45) {
+    $out = Join-Path $env:TEMP ('dsh-q-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+    $err = "$out.err"
+    $p = Start-Process -FilePath $Npm -ArgumentList $NpmArgs `
+        -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
+        throw "npm 查询超时（$TimeoutSec 秒）"
+    }
+    $raw = Get-Content -LiteralPath $out -Raw -ErrorAction SilentlyContinue
+    $errText = Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
+    if (-not $raw) { throw "npm 返回为空。$errText" }
+    return $raw
+}
+
+function Invoke-Preflight([string]$TargetSpec) {
+    $items = New-Object System.Collections.Generic.List[object]
+    $resolved = ''
+    $engines = ''
+
+    # 1) npm / Node 可执行文件
+    $npmPathOk = Test-Path $Npm
+    $nodePathOk = Test-Path $SystemNode
+    $nodeVer = ''
+    if ($nodePathOk) {
+        try { $nodeVer = (& $SystemNode -v).Trim() } catch { $nodePathOk = $false; $nodeVer = '' }
+    }
+    $items.Add((New-PreflightItem 'Node 可执行文件' $nodePathOk $(if ($nodePathOk) { "$SystemNode（$nodeVer）" } else { "找不到：$SystemNode" })))
+
+    # 2) registry 可达 + 目标版本真实存在 + 目标包的 engines.node（一次 npm view 取齐）
+    $regOk = $false
+    $regDetail = ''
+    if ($npmPathOk) {
+        try {
+            $raw = @(Invoke-NpmQuery @('view', "@deepseek-ai/dsh@$TargetSpec", 'version', 'engines.node', '--json') 45)
+            $obj = ($raw -join '') | ConvertFrom-Json
+            if ($obj -is [array]) { $obj = $obj[0] }
+            $resolved = [string]$obj.version
+            if ($obj.engines -and $obj.engines.node) { $engines = [string]$obj.engines.node }
+            $regOk = ($resolved -and $resolved -match '^\d+\.\d+\.\d+')
+            $regDetail = if ($regOk) { "目标版本 $resolved 存在" } else { 'npm 未返回版本号' }
+        }
+        catch { $regDetail = "npm 查询失败：$($_.Exception.Message)" }
+    }
+    else { $regDetail = "找不到 npm：$Npm" }
+    $items.Add((New-PreflightItem 'npm registry 可达 / 目标版本存在' $regOk $regDetail))
+
+    # 3) Node 版本是否满足目标包 engines.node
+    $nodeOk = $false
+    $nodeDetail = '取不到目标包 engines.node，无法确认 Node 兼容性'
+    if ($regOk -and $engines -and $nodeVer) {
+        $nodeOk = Test-VersionRange $nodeVer $engines
+        $nodeDetail = if ($nodeOk) { "Node $nodeVer 满足 engines.node $engines" } else { "Node $nodeVer 不满足 engines.node $engines，请先升级 Node" }
+    }
+    elseif (-not $nodePathOk) { $nodeDetail = 'Node 不存在，无法校验' }
+    elseif (-not $regOk) { $nodeDetail = 'registry 查询失败，无法取到 engines.node' }
+    $items.Add((New-PreflightItem 'Node 版本满足目标包要求' $nodeOk $nodeDetail))
+
+    # 4) 磁盘余量（全局安装目录所在盘）
+    $globalDir = Join-Path $env:APPDATA 'npm'
+    $diskOk = $false
+    $diskDetail = ''
+    try {
+        $anchor = if (Test-Path $globalDir) { $globalDir } else { $env:APPDATA }
+        $item = Get-Item -LiteralPath $anchor -Force -ErrorAction Stop
+        $free = $item.PSDrive.Free
+        if ($null -eq $free) { throw '取不到该盘的剩余空间' }
+        $freeMB = [int64]($free / 1MB)
+        $diskOk = ($freeMB -ge 500)
+        $diskDetail = "安装盘 $($item.PSDrive.Name) 可用 $freeMB MB（要求 ≥ 500 MB）"
+    }
+    catch { $diskDetail = "读取磁盘余量失败：$($_.Exception.Message)" }
+    $items.Add((New-PreflightItem '磁盘余量' $diskOk $diskDetail))
+
+    # 5) 全局安装目录可写
+    $writeOk = $false
+    $writeDetail = ''
+    try {
+        if (-not (Test-Path $globalDir)) { throw "全局安装目录不存在：$globalDir" }
+        $probe = Join-Path $globalDir ('.dsh-wizard-write-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+        Set-Content -LiteralPath $probe -Value 'ok' -Encoding ascii -ErrorAction Stop
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        $writeOk = $true
+        $writeDetail = "可写：$globalDir"
+    }
+    catch { $writeDetail = "不可写：$($_.Exception.Message)" }
+    $items.Add((New-PreflightItem '全局安装目录可写' $writeOk $writeDetail))
+
+    $allOk = -not ($items | Where-Object { -not $_.Ok })
+    return [pscustomobject]@{ Ok = $allOk; Items = $items; Resolved = $resolved; Engines = $engines }
+}
+
+# ---------------- 回滚支持 ----------------
+function Save-CurrentTarball([string]$Ver) {
+    if ($Ver -notmatch '^\d+\.\d+\.\d+') { Add-Log '当前版本不是具体版本号，跳过缓存（回滚将按版本号重装）'; return '' }
+    try {
+        if (-not (Test-Path $PkgCache)) { New-Item -ItemType Directory -Path $PkgCache -Force | Out-Null }
+        $raw = @(Invoke-NpmQuery @('pack', "@deepseek-ai/dsh@$Ver", '--pack-destination', $PkgCache, '--json') 120)
+        $obj = ($raw -join '') | ConvertFrom-Json
+        if ($obj -is [array]) { $obj = $obj[0] }
+        $file = [string]$obj.filename
+        if ($file) {
+            $tgz = Join-Path $PkgCache $file
+            if (Test-Path $tgz) {
+                Add-Log "已缓存当前版本：$tgz"
+                # 只保留最近 3 个 tarball
+                Get-ChildItem $PkgCache -Filter '*.tgz' -File -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 |
+                    Remove-Item -Force -ErrorAction SilentlyContinue
+                return $tgz
+            }
+        }
+        Add-Log '缓存当前版本失败：npm pack 未返回文件名'
+    }
+    catch { Add-Log "缓存当前版本失败（不影响升级）：$($_.Exception.Message)" }
+    return ''
+}
+
+function Restore-PreviousVersion([string]$OldVer, [string]$Tgz) {
+    if (-not $OldVer -or $OldVer -in @('未安装', '读取失败')) { Add-Log '没有可回滚的旧版本记录'; return $false }
+    try {
+        Stop-Instances | Out-Null
+        $spec = if ($Tgz -and (Test-Path $Tgz)) { $Tgz } else { $OldVer }
+        Add-Log "回滚：安装 $spec"
+        Invoke-NpmInstall $spec
+        $v = Get-InstalledVersion
+        Add-Log "回滚后版本：$v"
+        return ($v -eq $OldVer)
+    }
+    catch {
+        Add-Log "回滚失败：$($_.Exception.Message)"
+        return $false
+    }
+}
+
+# ---------------- 升级后健康检查 ----------------
+function Get-DshCliVersion {
+    if (-not (Test-Path $DshCmd)) { return '' }
+    $out = Join-Path $env:TEMP ('dsh-ver-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+    $err = "$out.err"
+    try {
+        $p = Start-Process -FilePath $DshCmd -ArgumentList '--version' `
+            -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
+        if (-not $p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
+            return ''
+        }
+        $raw = Get-Content -LiteralPath $out -Raw -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
+        $m = [regex]::Match([string]$raw, '\d+\.\d+\.\d+(?:-[0-9A-Za-z\.\-]+)?')
+        if ($m.Success) { return $m.Value }
+    }
+    catch { }
+    return ''
+}
+
+function Get-PostUpgradeIssues([string]$Expect, [string]$StdErrPath, [string]$Url) {
+    $issues = New-Object System.Collections.Generic.List[string]
+
+    $installed = Get-InstalledVersion
+    if ($Expect -and $installed -ne $Expect) { $issues.Add("包版本不符：期望 $Expect，实际 $installed") }
+
+    $cli = Get-DshCliVersion
+    if ($Expect -and $cli -and $cli -ne $Expect) { $issues.Add("dsh --version 自报 $cli，与期望 $Expect 不一致") }
+
+    if (-not (Get-LiveListenerPid 3080)) { $issues.Add('3080 未监听：web 服务没有起来') }
+    if (-not $Url) { $issues.Add('未解析到带 token 的访问地址，浏览器进不去') }
+
+    if ($StdErrPath -and (Test-Path $StdErrPath)) {
+        $errText = Get-Content -LiteralPath $StdErrPath -Raw -ErrorAction SilentlyContinue
+        foreach ($pat in @('Failed to load plugin', 'plugin load failed', 'Cannot find module', 'ERR_MODULE_NOT_FOUND')) {
+            if ($errText -and $errText.Contains($pat)) { $issues.Add("启动 stderr 出现插件加载错误：$pat"); break }
+        }
+    }
+    return ,$issues
+}
+
 function Start-WebAndGetUrl {
     # 启动输出落到 logs 目录（不是 TEMP），这样 token 地址在重启向导后仍可回溯
     $out = Join-Path $LogDir ('dsh-web-stdout-{0}-{1}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 6))
     $err = "$out.err"
+    $script:WebStdErrPath = $err
     $p = Start-Process -FilePath $DshCmd -ArgumentList 'web' -WorkingDirectory $WorkDir `
         -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
 
@@ -438,6 +777,7 @@ function Write-DiagnosticLog([string]$Reason) {
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('---- 版本信息 ----')
     [void]$sb.AppendLine("当前版本    : $(Get-InstalledVersion)")
+    [void]$sb.AppendLine("桌面版      : $(if (Get-DesktopVersion) { Get-DesktopVersion } else { '未检测到' })")
     [void]$sb.AppendLine("目标版本    : $(if ($script:TargetVer) { $script:TargetVer } else { '未确定' })")
     [void]$sb.AppendLine("dsh 包路径  : $DshPkg")
     try { [void]$sb.AppendLine("Node        : $((& $SystemNode -v).Trim())") } catch { [void]$sb.AppendLine('Node        : 读取失败') }
@@ -520,44 +860,64 @@ function Show-Error([object]$ErrObj, [string]$Reason, [string]$Action = '操作'
 # ---------------- 升级主流程 ----------------
 function Invoke-UpgradeFlow([string]$Spec) {
     $script:Stage = 'running'
-    $script:TargetVer = $Spec
     $script:btnUpgrade.Enabled = $false
     $script:btnNext.Enabled = $false
-    Set-Progress 3 '准备升级...'
+    Set-Progress 2 '升级前预检...'
     Add-Log "========== 开始升级到 $Spec =========="
 
     try {
-        # 环境检查
-        $nodeVer = (& $SystemNode -v).Trim()
-        $npmVer = (& $Npm --version).Trim()
-        Add-Log "Node=$nodeVer  npm=$npmVer"
-        Set-Progress 5 '环境检查完成'
+        $script:BeforeVer = Get-InstalledVersion
+        Add-Log "升级前版本：$($script:BeforeVer)"
 
-        # 停止实例与端口
+        # 1) 预检：任何一项不通过就停在这里，服务不被停、磁盘不被改
+        $pf = Invoke-Preflight $Spec
+        foreach ($it in $pf.Items) {
+            Add-Log ("预检 {0}：{1} — {2}" -f $(if ($it.Ok) { '通过' } else { '未通过' }), $it.Name, $it.Detail)
+        }
+        if (-not $pf.Ok) {
+            $bad = @($pf.Items | Where-Object { -not $_.Ok } | ForEach-Object { "· $($_.Name)：$($_.Detail)" })
+            throw ("升级前预检未通过，已中止，服务没有被停止：`r`n" + ($bad -join "`r`n"))
+        }
+        $expect = if ($pf.Resolved) { $pf.Resolved } else { $Spec }
+        $script:TargetVer = $expect
+        Add-Log "预检通过，目标版本 $expect"
+        Set-Progress 8 '预检通过'
+
+        # 2) 先把当前版本打成 tarball 缓存，撤包了也能回滚
+        $cacheTgz = Save-CurrentTarball $script:BeforeVer
+
+        # 3) 停止实例与端口
         $stopped = Stop-Instances
         Add-Log "共停止 $stopped 个进程"
-        Set-Progress 15 '开始安装新版本'
+        Set-Progress 18 '开始安装新版本'
 
-        # npm 安装
+        # 4) npm 安装
         Invoke-NpmInstall $Spec
+        Set-Progress 88 '安装完成，正在启动'
 
-        # 校验
-        Set-Progress 90 '安装完成，正在校验版本'
-        $newVer = Get-InstalledVersion
-        Add-Log "升级后版本：$newVer"
-        Set-Progress 92 "版本校验：$newVer"
+        # 5) 启动 + 解析访问地址
+        $script:WebUrl = Start-WebAndGetUrl
+        Set-Progress 94 '健康检查'
 
-        if ($newVer -ne $Spec -and $Spec -notmatch '^(alpha|latest|next)$') {
-            Add-Log "注意：请求版本 $Spec，实际安装 $newVer"
+        # 6) 健康检查：版本 / CLI 自报 / 端口 / token 地址 / 插件加载报错
+        # 注意：Get-PostUpgradeIssues 返回的是 List 对象本身，这里不要再套 @()，
+        # 否则 @() 会把它当成单个元素，Count 恒为 1，从而误判"健康检查失败"
+        $issues = Get-PostUpgradeIssues $expect $script:WebStdErrPath $script:WebUrl
+        foreach ($i in $issues) { Add-Log "健康检查未通过：$i" }
+
+        if ($issues.Count -gt 0) {
+            Set-Progress 96 '健康检查未通过，正在回滚'
+            $rolled = Restore-PreviousVersion $script:BeforeVer $cacheTgz
+            $script:WebUrl = Start-WebAndGetUrl
+            $tail = if ($rolled) { "已自动回滚到 $($script:BeforeVer)，服务已用旧版本重新拉起。" } else { "自动回滚失败，需要手动重装旧版本 $($script:BeforeVer)。" }
+            throw ("升级后健康检查未通过。$tail`r`n问题清单：`r`n· " + ($issues -join "`r`n· "))
         }
 
-        # 启动
-        Set-Progress 95 '启动 dsh web'
-        $script:WebUrl = Start-WebAndGetUrl
         Set-Progress 100 '升级完成'
-
-        $script:lblCurrent.Text = "当前版本：$newVer"
-        $script:lblStatus.Text = "升级完成：$script:BeforeVer → $newVer"
+        $newVer = Get-InstalledVersion
+        $script:lblCurrent.Text = Get-CurrentVersionText
+        $script:lblDesktop.Text = Get-DesktopNote $newVer (Get-DesktopVersion)
+        $script:lblStatus.Text = "升级完成：$($script:BeforeVer) → $newVer"
         if ($script:WebUrl) {
             Add-Log "Web UI：$script:WebUrl"
             if ($script:btnOpenWeb) {
@@ -568,7 +928,9 @@ function Invoke-UpgradeFlow([string]$Spec) {
         $script:Stage = 'done'
 
         [System.Windows.Forms.MessageBox]::Show(
-            ("升级完成。`r`n`r`n版本：{0} -> {1}`r`n{2}" -f $script:BeforeVer, $newVer, $(if ($script:WebUrl) { "访问地址：$script:WebUrl" } else { '服务已启动，但未解析到访问地址，请查看日志。' })),
+            ("升级完成。`r`n`r`n版本：{0} -> {1}`r`n{2}`r`n{3}" -f $script:BeforeVer, $newVer,
+                $(if ($script:WebUrl) { "访问地址：$script:WebUrl" } else { '服务已启动，但未解析到访问地址，请查看日志。' }),
+                $(Get-DesktopNote $newVer (Get-DesktopVersion))),
             '升级成功',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Information
@@ -582,13 +944,22 @@ function Invoke-UpgradeFlow([string]$Spec) {
 # ---------------- 命令行自检模式 ----------------
 if ($CliCheck) {
     $cur = Get-InstalledVersion
-    Write-Host "当前版本：$cur"
+    $desk = Get-DesktopVersion
+    Write-Host "当前版本（CLI）：$cur"
+    Write-Host ("桌面版：{0}" -f $(if ($desk) { $desk } else { '未检测到' }))
     try {
         $tags = Get-NpmTags
-        Write-Host "alpha ：$($tags.alpha)"
-        Write-Host "latest：$($tags.latest)"
-        Write-Host "next  ：$($tags.next)"
-        Write-Host ("alpha 与当前比较：{0}" -f (Compare-SemVer $tags.alpha $cur))
+        foreach ($n in $ChannelWhitelist) {
+            Write-Host ("{0,-6}：{1}" -f $n, (Get-TagVersion $tags $n))
+        }
+        Write-Host ("stage ：{0}（CI 占位包，已排除）" -f $tags.stage)
+        $t = Resolve-TargetVersion $tags 'latest'
+        Write-Host ("目标版本（latest）：{0} — {1}" -f $t.Version, $t.Source)
+        Write-Host ("与当前比较：{0}" -f (Compare-SemVer $t.Version $cur))
+        $pf = Invoke-Preflight $t.Version
+        foreach ($it in $pf.Items) {
+            Write-Host ("预检 {0}：{1} — {2}" -f $(if ($it.Ok) { '通过' } else { '未通过' }), $it.Name, $it.Detail)
+        }
     }
     catch { Write-Host "检查失败：$($_.Exception.Message)" }
     exit 0
@@ -623,37 +994,58 @@ function New-Label([string]$text, [int]$x, [int]$y, [int]$w, [int]$h, [single]$s
 $lblTitle = New-Label 'DeepSeek Harness 升级向导' 24 14 500 30 15 $true
 $form.Controls.Add($lblTitle)
 
-$lblHint = New-Label '先查看当前版本，再检查是否有可用更新。' 24 46 600 22 9 $false
+$lblHint = New-Label '先选目标通道，再检查是否有可用更新；升级前会自动预检，失败则不动服务。' 24 46 700 22 9 $false
 $lblHint.ForeColor = [System.Drawing.Color]::Gray
 $form.Controls.Add($lblHint)
 
-$lblCurrent = New-Label ("当前版本：{0}" -f (Get-InstalledVersion)) 24 76 700 24 10 $true
+$lblCurrent = New-Label (Get-CurrentVersionText) 24 74 730 22 9 $true
 $form.Controls.Add($lblCurrent)
 
-$lblLatest = New-Label '最新版本：尚未检查' 24 104 720 24 10 $false
+# 桌面版是独立安装（Electron），npm 升级管不到它，单独一行显示差距
+$lblDesktop = New-Label (Get-DesktopNote (Get-InstalledVersion) (Get-DesktopVersion)) 24 96 730 20 9 $false
+$lblDesktop.ForeColor = [System.Drawing.Color]::FromArgb(120, 80, 0)
+$form.Controls.Add($lblDesktop)
+
+$lblLatest = New-Label '最新版本：尚未检查' 24 118 730 22 9 $false
 $form.Controls.Add($lblLatest)
 
-$lblStatus = New-Label '点击「下一步」检查最新版本' 24 134 730 44 9 $false
+# 目标通道：默认 latest（稳定版），可选 next / alpha / auto
+$lblChannel = New-Label '目标通道' 24 150 80 22 9 $true
+$form.Controls.Add($lblChannel)
+
+$cmbChannel = New-Object System.Windows.Forms.ComboBox
+$cmbChannel.DropDownStyle = 'DropDownList'
+$cmbChannel.Location = New-Object System.Drawing.Point(104, 146)
+$cmbChannel.Size = New-Object System.Drawing.Size(160, 24)
+[void]$cmbChannel.Items.AddRange(@('latest（稳定版）', 'next', 'alpha（预览版）', 'auto（多通道取最高）'))
+$cmbChannel.SelectedIndex = 0
+$form.Controls.Add($cmbChannel)
+
+$lblChannelHint = New-Label '默认 latest；只按该通道决定目标版本，不会被 0.0.0-stage 之类的占位包带偏' 274 150 440 22 8 $false
+$lblChannelHint.ForeColor = [System.Drawing.Color]::Gray
+$form.Controls.Add($lblChannelHint)
+
+$lblStatus = New-Label '点击「下一步」检查最新版本' 24 176 730 42 9 $false
 $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(0, 90, 160)
 $form.Controls.Add($lblStatus)
 
 $progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Location = New-Object System.Drawing.Point(24, 184)
+$progress.Location = New-Object System.Drawing.Point(24, 226)
 $progress.Size = New-Object System.Drawing.Size(660, 22)
 $progress.Minimum = 0
 $progress.Maximum = 100
 $progress.Value = 0
 $form.Controls.Add($progress)
 
-$lblPercent = New-Label '0%' 694 182 60 24 10 $true
+$lblPercent = New-Label '0%' 694 224 60 24 10 $true
 $form.Controls.Add($lblPercent)
 
-$lblLogTitle = New-Label '详细日志' 24 214 200 22 9 $true
+$lblLogTitle = New-Label '详细日志' 24 256 200 22 9 $true
 $form.Controls.Add($lblLogTitle)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(24, 238)
-$txtLog.Size = New-Object System.Drawing.Size(730, 246)
+$txtLog.Location = New-Object System.Drawing.Point(24, 280)
+$txtLog.Size = New-Object System.Drawing.Size(730, 198)
 $txtLog.Multiline = $true
 $txtLog.ReadOnly = $true
 $txtLog.ScrollBars = 'Vertical'
@@ -662,26 +1054,26 @@ $txtLog.BackColor = [System.Drawing.Color]::FromArgb(250, 250, 250)
 $txtLog.Font = New-Object System.Drawing.Font('Consolas', 8.5)
 $form.Controls.Add($txtLog)
 
-$lblServiceTitle = New-Label '服务控制' 24 494 100 22 9 $true
+$lblServiceTitle = New-Label '服务控制' 24 488 100 22 9 $true
 $form.Controls.Add($lblServiceTitle)
 
 $btnStop = New-Object System.Windows.Forms.Button
 $btnStop.Text = '停止全部实例'
-$btnStop.Location = New-Object System.Drawing.Point(24, 518)
+$btnStop.Location = New-Object System.Drawing.Point(24, 510)
 $btnStop.Size = New-Object System.Drawing.Size(150, 32)
 $btnStop.ForeColor = [System.Drawing.Color]::FromArgb(170, 40, 40)
 $form.Controls.Add($btnStop)
 
 $btnRestart = New-Object System.Windows.Forms.Button
 $btnRestart.Text = '重启服务'
-$btnRestart.Location = New-Object System.Drawing.Point(184, 518)
+$btnRestart.Location = New-Object System.Drawing.Point(184, 510)
 $btnRestart.Size = New-Object System.Drawing.Size(150, 32)
 $btnRestart.ForeColor = [System.Drawing.Color]::FromArgb(0, 100, 60)
 $form.Controls.Add($btnRestart)
 
 $btnStart = New-Object System.Windows.Forms.Button
 $btnStart.Text = '启动服务'
-$btnStart.Location = New-Object System.Drawing.Point(344, 518)
+$btnStart.Location = New-Object System.Drawing.Point(344, 510)
 $btnStart.Size = New-Object System.Drawing.Size(150, 32)
 $btnStart.ForeColor = [System.Drawing.Color]::FromArgb(0, 80, 150)
 $form.Controls.Add($btnStart)
@@ -689,38 +1081,38 @@ $form.Controls.Add($btnStart)
 # 常驻「打开 dsh web」：服务在跑就直接开浏览器，没跑就先拉起再开
 $btnOpenWebUi = New-Object System.Windows.Forms.Button
 $btnOpenWebUi.Text = '打开 dsh web'
-$btnOpenWebUi.Location = New-Object System.Drawing.Point(502, 518)
+$btnOpenWebUi.Location = New-Object System.Drawing.Point(502, 510)
 $btnOpenWebUi.Size = New-Object System.Drawing.Size(144, 32)
 $btnOpenWebUi.ForeColor = [System.Drawing.Color]::FromArgb(40, 40, 40)
 $form.Controls.Add($btnOpenWebUi)
 
-$lblServiceHint = New-Label '停止会断开 Web UI；启动 / 重启会自动解析访问地址' 132 496 620 20 8 $false
+$lblServiceHint = New-Label '停止会断开 Web UI；启动 / 重启会自动解析访问地址' 132 486 620 20 8 $false
 $lblServiceHint.ForeColor = [System.Drawing.Color]::Gray
 $form.Controls.Add($lblServiceHint)
 
 $btnNext = New-Object System.Windows.Forms.Button
 $btnNext.Text = '下一步：检查最新版本'
-$btnNext.Location = New-Object System.Drawing.Point(24, 560)
+$btnNext.Location = New-Object System.Drawing.Point(24, 552)
 $btnNext.Size = New-Object System.Drawing.Size(190, 34)
 $form.Controls.Add($btnNext)
 
 $btnUpgrade = New-Object System.Windows.Forms.Button
 $btnUpgrade.Text = '升级到最新版'
-$btnUpgrade.Location = New-Object System.Drawing.Point(224, 560)
+$btnUpgrade.Location = New-Object System.Drawing.Point(224, 552)
 $btnUpgrade.Size = New-Object System.Drawing.Size(230, 34)
 $btnUpgrade.Enabled = $false
 $form.Controls.Add($btnUpgrade)
 
 $btnOpenLog = New-Object System.Windows.Forms.Button
 $btnOpenLog.Text = '打开日志'
-$btnOpenLog.Location = New-Object System.Drawing.Point(464, 560)
+$btnOpenLog.Location = New-Object System.Drawing.Point(464, 552)
 $btnOpenLog.Size = New-Object System.Drawing.Size(100, 34)
 $btnOpenLog.Enabled = $false
 $form.Controls.Add($btnOpenLog)
 
 $btnOpenWeb = New-Object System.Windows.Forms.Button
 $btnOpenWeb.Text = '打开界面'
-$btnOpenWeb.Location = New-Object System.Drawing.Point(572, 560)
+$btnOpenWeb.Location = New-Object System.Drawing.Point(572, 552)
 $btnOpenWeb.Size = New-Object System.Drawing.Size(94, 34)
 $btnOpenWeb.Enabled = $false
 $btnOpenWeb.Visible = $false
@@ -728,7 +1120,7 @@ $btnOpenWeb.Visible = $false
 
 $btnClose = New-Object System.Windows.Forms.Button
 $btnClose.Text = '关闭'
-$btnClose.Location = New-Object System.Drawing.Point(676, 560)
+$btnClose.Location = New-Object System.Drawing.Point(676, 552)
 $btnClose.Size = New-Object System.Drawing.Size(74, 34)
 $form.Controls.Add($btnClose)
 
@@ -739,6 +1131,8 @@ $script:progress = $progress
 $script:lblPercent = $lblPercent
 $script:lblStatus = $lblStatus
 $script:lblCurrent = $lblCurrent
+$script:lblDesktop = $lblDesktop
+$script:cmbChannel = $cmbChannel
 $script:lblLatest = $lblLatest
 $script:btnNext = $btnNext
 $script:btnUpgrade = $btnUpgrade
@@ -751,6 +1145,11 @@ $script:btnOpenWeb = $btnOpenWeb
 
 Add-Log '向导已启动'
 Add-Log ("当前版本：{0}" -f (Get-InstalledVersion))
+try {
+    $deskNow = Get-DesktopVersion
+    Add-Log ("桌面版：{0}" -f $(if ($deskNow) { $deskNow } else { '未检测到（%LOCALAPPDATA%\Programs\DeepSeek Harness 下无 version 文件）' }))
+}
+catch { Add-Log "桌面版版本读取失败：$($_.Exception.Message)" }
 
 # 启动时报告一次服务状态，避免"以为是断连、其实进程早没了"这类误判
 try {
@@ -772,42 +1171,83 @@ catch {
 }
 
 # ---------------- 事件 ----------------
-$btnNext.Add_Click({
-    if ($script:Stage -eq 'running') { return }
+function Get-SelectedChannel {
+    $i = if ($script:cmbChannel) { $script:cmbChannel.SelectedIndex } else { 0 }
+    switch ($i) {
+        1 { return 'next' }
+        2 { return 'alpha' }
+        3 { return 'auto' }
+        default { return 'latest' }
+    }
+}
+
+function Invoke-CheckUpdate {
+    # 检查/升级过程中不接受重复触发（连点「下一步」或切通道都会走到这里）
+    if ($script:Stage -in @('running', 'checking')) { return }
     $script:btnNext.Enabled = $false
-    $script:stage = 'checking'
+    $script:Stage = 'checking'
     Set-Progress 0 '正在查询 npm 上的最新版本...'
     Add-Log '================ 检查更新 ================'
 
     try {
         $tags = Get-NpmTags
-        Add-Log ("npm dist-tags：alpha={0}  latest={1}  next={2}" -f $tags.alpha, $tags.latest, $tags.next)
-        $script:lblLatest.Text = ("最新版本：alpha {0}    latest {1}" -f $tags.alpha, $tags.latest)
+        Add-Log ("npm dist-tags：alpha={0}  latest={1}  next={2}  stage={3}" -f $tags.alpha, $tags.latest, $tags.next, $tags.stage)
+
+        $t = Resolve-TargetVersion $tags (Get-SelectedChannel)
+        $script:TargetVer = $t.Version
+        Add-Log ('候选：' + (($t.Candidates | ForEach-Object { "$($_.Channel)=$($_.Version)" }) -join '，'))
+        Add-Log ("目标版本：{0}（{1}）" -f $t.Version, $t.Source)
+        $script:lblLatest.Text = ("最新版本：{0}（{1}）" -f $t.Version, $t.Source)
 
         $cur = Get-InstalledVersion
         $script:BeforeVer = $cur
-        $cmp = Compare-SemVer $tags.alpha $cur
+        $script:lblDesktop.Text = Get-DesktopNote $cur (Get-DesktopVersion)
 
+        $cmp = Compare-SemVer $t.Version $cur
         if ($cmp -gt 0) {
-            $script:TargetVer = $tags.alpha
-            $script:btnUpgrade.Text = "升级到 $($tags.alpha)"
+            $script:btnUpgrade.Text = "升级到 $($t.Version)"
             $script:btnUpgrade.Enabled = $true
-            $script:lblStatus.Text = ("发现新版本：{0}（当前 {1}）。点击右侧按钮开始升级。" -f $tags.alpha, $cur)
             $script:Stage = 'checked'
-            Set-Progress 0 '等待用户确认升级'
+            Set-Progress 0 '预检中（只读检查，不会停服务）'
+
+            $pf = Invoke-Preflight $t.Version
+            foreach ($it in $pf.Items) {
+                Add-Log ("预检 {0}：{1} — {2}" -f $(if ($it.Ok) { '通过' } else { '未通过' }), $it.Name, $it.Detail)
+            }
+            if ($pf.Ok) {
+                $script:lblStatus.Text = ("发现新版本：{0}（当前 {1}）。预检通过，可点右侧按钮升级。" -f $t.Version, $cur)
+                Set-Progress 0 '预检通过，等待确认升级'
+            }
+            else {
+                $bad = @($pf.Items | Where-Object { -not $_.Ok })
+                $script:lblStatus.Text = ("发现新版本：{0}，但预检未通过：{1}。点升级也会先被拦下。" -f $t.Version, (($bad | ForEach-Object { $_.Name }) -join '、'))
+                Set-Progress 0 '预检未通过'
+            }
         }
         else {
             $script:lblStatus.Text = ("已是最新版本（{0}），无需升级。" -f $cur)
             $script:Stage = 'uptodate'
+            $script:btnUpgrade.Enabled = $false
+            $script:btnUpgrade.Text = '升级到最新版'
             Set-Progress 100 '已是最新版本'
         }
-        $script:btnNext.Enabled = $true
     }
     catch {
         Show-Error $_ $_.Exception.Message
-        $script:btnNext.Enabled = $true
         Set-Progress 0 '检查失败'
     }
+    finally {
+        $script:btnNext.Enabled = $true
+    }
+}
+
+$btnNext.Add_Click({ Invoke-CheckUpdate })
+
+# 切换通道后立刻按新通道重算目标版本（纯只读，不动服务）
+$cmbChannel.Add_SelectedIndexChanged({
+    if ($script:Stage -in @('running', 'stopping', 'restarting', 'starting', 'opening')) { return }
+    Add-Log ('切换通道：' + (Get-SelectedChannel))
+    Invoke-CheckUpdate
 })
 
 $btnUpgrade.Add_Click({

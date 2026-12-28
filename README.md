@@ -20,8 +20,11 @@ This wizard handles all three.
 
 ### Features
 
-- **Version check** — reads the installed version from `package.json`, then queries `npm dist-tags` for `alpha` / `latest` / `next`, and compares them with a semver-aware comparator that also understands prerelease segments.
-- **Guided upgrade** — asks before doing anything destructive, then: stop instances → wait for ports to actually free → `npm install -g` with the explicit `--allow-scripts` list → verify version.
+- **Version check** — reads the installed CLI version from `package.json` and the desktop-app version from its `version` file, shows both side by side, and warns when the desktop app lags behind the CLI. Then it queries `npm dist-tags` and compares versions with a semver-aware comparator that understands prerelease segments.
+- **Channel selector** — pick `latest` (default), `next`, `alpha`, or `auto` (highest across the three). `latest` and `next` also point at the newest build now; older builds only compared `alpha`, which can be older than `latest`, so a newer release never showed up. The `stage` tag is ignored on purpose: it currently holds the CI placeholder `0.0.0-stage.1` with no `bin` and no dependencies, and letting it into a "highest version" comparison would corrupt the result.
+- **Preflight before touching anything** — Node version against the target package's own `engines.node`, npm registry reachability, target version existence, free disk space (≥ 500 MB), and writability of the global npm directory. If any check fails, the upgrade stops right there and **no service is stopped**.
+- **Guided upgrade** — asks before doing anything destructive, then: cache the current version as a tarball → stop instances → wait for ports to actually free → `npm install -g` with the explicit `--allow-scripts` list → verify version.
+- **Health check and automatic rollback** — after install it verifies the installed package version, `dsh --version`, that port 3080 is listening, that a token URL was parsed, and that stderr has no plugin-load failures. If anything fails, it reinstalls the cached previous version, restarts the service on it, and reports what happened.
 - **Service control** — `Stop all instances`, `Restart`, `Start` and `Open dsh web` buttons. Instances are found by two criteria (node command lines referencing the dsh package, plus whatever process owns ports 3080/18788), the whole process tree is killed, and the wizard never kills itself.
 - **One-click open** — reopens the Web UI in your default browser, even after you closed the tab. It validates the token URL with a real HTTP request before using it.
 - **Progress and diagnostics** — progress bar with percentage, elapsed-time status line, and a structured error log (system info, Node/npm versions, exception + stack, npm stdout/stderr tail, port owners, process list, timeline) that you can hand to an AI agent for analysis.
@@ -52,9 +55,10 @@ Optional — create a desktop shortcut pointing at `dsh-upgrade.cmd` (the script
 
 ### How to use
 
-1. The window opens and shows the installed version plus whether the service is running.
-2. Click **Next: check latest version** — the wizard queries npm and tells you if there is something newer.
-3. If yes, click **Upgrade to latest**, confirm the dialog, and watch the progress bar.
+1. The window opens and shows the CLI version, the desktop-app version (with a lag warning when relevant), and whether the service is running.
+2. Pick a target channel (default `latest`).
+3. Click **Next: check latest version** — the wizard queries npm, resolves the target for that channel, and runs the preflight checks.
+4. If a newer version exists and preflight passed, click **Upgrade to latest**, confirm the dialog, and watch the progress bar.
 4. When it finishes, the service is started again and its access URL is shown.
 
 The service row works independently of the version flow:
@@ -80,7 +84,7 @@ The wizard therefore:
 | --- | --- |
 | `dsh-upgrade-gui.ps1` | The wizard (PowerShell + WinForms, single file) |
 | `dsh-upgrade.cmd` | Double-click launcher; hides the console, calls `pwsh` (or `powershell`) |
-| `dsh-upgrade.ps1` | Headless CLI version for scripting/automation |
+| `dsh-upgrade.ps1` | Headless CLI version for scripting/automation (`-Channel alpha\|latest\|next\|auto`, `-Version`, `-NoStart`, `-Background`, `-DryRun`); it runs the same preflight before stopping anything, and rolls back if the version after install does not match |
 | `logs/` | Run logs and error reports (git-ignored) |
 
 ### Assumptions baked into the script
@@ -92,6 +96,8 @@ These are hard-coded constants near the top of `dsh-upgrade-gui.ps1`; edit them 
 | `$Npm` | `C:\Program Files\nodejs\npm.cmd` |
 | `$DshCmd` | `%APPDATA%\npm\dsh.cmd` |
 | `$KnownPorts` | `3080`, `18788` |
+| `$DesktopDir` | `%LOCALAPPDATA%\Programs\DeepSeek Harness` (desktop-app version probe) |
+| `$PkgCache` | `logs\pkgcache` (rollback tarballs, keeps the last 3) |
 | `$WorkDir` | `%USERPROFILE%\Desktop` |
 | `--allow-scripts` | `@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs` |
 
@@ -100,6 +106,8 @@ These are hard-coded constants near the top of `dsh-upgrade-gui.ps1`; edit them 
 - Only processes whose command line matches the dsh package, or that own the two known ports, are killed. The wizard excludes itself and its ancestors.
 - Stopping the service disconnects the Web UI; session data on disk is not deleted.
 - The upgrade itself is a plain `npm install -g`, so a failed run can be retried and the previous version reinstalled.
+- Preflight failures abort before the service is stopped, and health-check failures trigger an automatic rollback, so you are not left with "service down, version unchanged".
+- The desktop app is a separate Electron install; the wizard only reads its version and tells you to update it from inside the app. In-app updates are reliable again in `dsh` 0.4.0.
 
 ---
 
@@ -117,8 +125,11 @@ DeepSeek Harness 通过 npm 分发，GitHub release 里只有 `Source code (zip/
 
 ### 功能
 
-- **版本检查**：从 `package.json` 读当前版本，再查 npm 的 `alpha` / `latest` / `next` 三个 tag，用支持预发布段的 semver 比较逻辑判断有没有新版。
-- **引导式升级**：先弹窗确认，然后停实例 → 等端口真正释放 → 带 `--allow-scripts` 执行 `npm install -g` → 校验版本。
+- **版本检查**：CLI 版本从 `package.json` 读，桌面版版本从安装目录的 `version` 文件读，两个版本并排显示，桌面版落后时给出提示。再查 npm 的 `latest` / `next` / `alpha` 三个 tag，用支持预发布段的 semver 比较逻辑判断有没有新版。
+- **通道选择**：界面可选 `latest`（默认）/ `next` / `alpha` / `auto`（三者取最高）。旧版只比 `alpha`，而 `alpha` 可能比 `latest` 旧，导致更新的版本永远显示不出来；`stage` 通道一律忽略，因为它目前放的是 CI 占位包 `0.0.0-stage.1`（没有 `bin`、零依赖），混进"取最高版本"的候选会把结果带偏。
+- **升级前预检**：按目标包自己声明的 `engines.node` 校验 Node 版本、校验 npm registry 可达、目标版本真实存在、磁盘余量（≥ 500 MB）、全局 npm 目录可写。任何一项不过就当场中止，**服务一个都不停**。
+- **引导式升级**：先弹窗确认，然后把当前版本打成 tarball 缓存 → 停实例 → 等端口真正释放 → 带 `--allow-scripts` 执行 `npm install -g` → 校验版本。
+- **健康检查与自动回滚**：装完校验包版本、`dsh --version` 自报版本、3080 是否在监听、是否解析到 token 地址、启动 stderr 有没有插件加载失败。任一项不过就回装缓存里的旧版本、用旧版本重新拉起服务，并把原因写进日志。
 - **服务控制**：停止全部实例 / 重启 / 启动 / 打开 dsh web。实例识别用双重判据（node 命令行匹配 dsh 包 + 占用 3080/18788 的监听进程），递归杀掉整棵进程树，且会排除向导自身及其祖先。
 - **一键打开**：网页关掉了也能重新打开，并且**先用真实 HTTP 请求验证 token 是否有效**再用。
 - **进度与诊断**：进度条带百分比、按秒更新的状态行，失败时生成结构化错误日志（系统信息、Node/npm 版本、异常与调用栈、npm 输出尾部、端口占用、进程清单、时间线），可以直接丢给 AI Agent 分析。
@@ -149,10 +160,11 @@ cd dsh-upgrade-wizard
 
 ### 使用流程
 
-1. 打开窗口，先显示当前版本和服务是否在运行。
-2. 点「下一步：检查最新版本」，向导查询 npm 并告诉你是否有更新。
-3. 有新版就点「升级到最新版」，确认后看进度条。
-4. 完成后自动重新拉起服务并显示访问地址。
+1. 打开窗口，显示 CLI 版本、桌面版版本（落后时会标出来）以及服务是否在运行。
+2. 选目标通道（默认 `latest`）。
+3. 点「下一步：检查最新版本」，向导查询 npm、按通道算出目标版本，并跑一遍预检。
+4. 有新版且预检通过，就点「升级到最新版」，确认后看进度条。
+5. 完成后自动重新拉起服务、显示访问地址；健康检查不过会自动回滚。
 
 服务控制那行与版本流程相互独立：
 
@@ -177,7 +189,7 @@ cd dsh-upgrade-wizard
 | --- | --- |
 | `dsh-upgrade-gui.ps1` | 向导本体（PowerShell + WinForms，单文件） |
 | `dsh-upgrade.cmd` | 双击启动器，隐藏控制台并调用 `pwsh`（或 `powershell`） |
-| `dsh-upgrade.ps1` | 无界面命令行版，适合脚本/自动化 |
+| `dsh-upgrade.ps1` | 无界面命令行版，适合脚本/自动化（`-Channel alpha\|latest\|next\|auto`、`-Version`、`-NoStart`、`-Background`、`-DryRun`）；同样先预检再停服务，装完版本不符会自动回滚 |
 | `logs/` | 运行日志与错误报告（已在 `.gitignore` 中排除） |
 
 ### 脚本内置的假设
@@ -189,6 +201,8 @@ cd dsh-upgrade-wizard
 | `$Npm` | `C:\Program Files\nodejs\npm.cmd` |
 | `$DshCmd` | `%APPDATA%\npm\dsh.cmd` |
 | `$KnownPorts` | `3080`、`18788` |
+| `$DesktopDir` | `%LOCALAPPDATA%\Programs\DeepSeek Harness`（读桌面版版本号） |
+| `$PkgCache` | `logs\pkgcache`（回滚用的 tarball，只留最近 3 个） |
 | `$WorkDir` | `%USERPROFILE%\Desktop` |
 | `--allow-scripts` | `@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs` |
 
@@ -197,3 +211,5 @@ cd dsh-upgrade-wizard
 - 只杀命令行匹配 dsh 包、或占用这两个端口的进程，并排除向导自身及其父进程链。
 - 停止服务会断开 Web UI，但不会删除磁盘上的会话数据。
 - 升级本质是一次 `npm install -g`，失败可以直接重试，也可以回装旧版本。
+- 预检不通过会在停服务之前中止；健康检查不通过会自动回滚，不会停在"服务停了、版本没升"的最差状态。
+- 桌面版是独立的 Electron 安装，向导只读取它的版本号并提示你在应用内更新，不会去动它的安装目录。`dsh` 0.4.0 已修复桌面端更新渠道订阅丢失的问题，应用内更新可以正常用了。
